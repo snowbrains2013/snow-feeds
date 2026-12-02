@@ -1,10 +1,15 @@
-# SnowBrains feeds in the cloud: runs every 20 minutes, 24 hours a day, free on a public repository.
+# SnowBrains feeds in the cloud: refreshed every 20 minutes, 24 hours a day, free on a public repository.
 # 1. the feed factory (roads, avalanche, page watch, news searches, Google News relay)
 # 2. the collector: every feed in Subscriptions.opml -> nnw.sqlite (same layout as NetNewsWire's database)
-# Output goes to the "data" branch, replaced each run so the repository stays small:
+# Output goes to the "data" branch, replaced each cycle so the repository stays small:
 #   https://raw.githubusercontent.com/OWNER/snow-feeds/data/nnw.sqlite.gz   (what the cloud scan reads)
 #   https://raw.githubusercontent.com/OWNER/snow-feeds/data/status.json     (feed factory health)
 #   https://raw.githubusercontent.com/OWNER/snow-feeds/data/collect_status.json
+#
+# GitHub only starts scheduled workflows every couple of hours in practice (it delays and drops
+# frequent cron triggers), so each run now LOOPS: it refreshes the feeds every 20 minutes for
+# about 5.5 hours. The schedule below just makes sure a new run is always queued to take over
+# (the concurrency group keeps one waiting while the current one is still looping).
 name: feeds
 on:
   schedule:
@@ -18,7 +23,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,18 +35,27 @@ jobs:
           if git fetch --depth=1 origin data 2>/dev/null; then git --work-tree=out checkout FETCH_HEAD -- . ; git reset -q; fi
           if [ -f out/nnw.sqlite.gz ]; then gunzip -f out/nnw.sqlite.gz; fi
           if [ -f seed.sqlite.gz ]; then gunzip -kf seed.sqlite.gz; fi
-      - name: Feed factory (roads, avalanche, page watch, news searches, Google News relay)
+      - name: Refresh every 20 minutes for about 5.5 hours
         env:
           NPS_API_KEY: ${{ secrets.NPS_API_KEY }}
           SBFF_OPML: Subscriptions.opml
-        run: python3 feedfactory.py run --out out || echo "feed factory failed; carrying on with the collector"
-      - name: Collector (every feed in Subscriptions.opml)
-        run: python3 collect.py --opml Subscriptions.opml --ff out --db out/nnw.sqlite --seed seed.sqlite
-      - name: Publish to the data branch
+          PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
-          gzip -9f out/nnw.sqlite
-          cd out
-          rm -rf .git && git init -q -b data
-          git config user.name "snow-feeds" && git config user.email "snow-feeds@users.noreply.github.com"
-          git add -A && git commit -qm "feeds $(date -u +%FT%TZ)"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+          START=$(date +%s)
+          CYCLE=0
+          while :; do
+            CYCLE=$((CYCLE+1)); T0=$(date +%s)
+            echo "=== cycle $CYCLE at $(date -u +%FT%TZ) ==="
+            python3 feedfactory.py run --out out || echo "feed factory failed; carrying on with the collector"
+            python3 collect.py --opml Subscriptions.opml --ff out --db out/nnw.sqlite --seed seed.sqlite || echo "collector failed this cycle"
+            # publish a copy (out/ keeps the uncompressed database for the next cycle)
+            rm -rf pub && mkdir pub
+            cp -a out/. pub/ && rm -rf pub/.git pub/nnw.sqlite
+            [ -f out/nnw.sqlite ] && gzip -9c out/nnw.sqlite > pub/nnw.sqlite.gz
+            (cd pub && git init -q -b data && git config user.name "snow-feeds" && git config user.email "snow-feeds@users.noreply.github.com" \
+              && git add -A && git commit -qm "feeds $(date -u +%FT%TZ)" && git push -qf "$PUSH_URL" data) || echo "publish failed this cycle"
+            NOW=$(date +%s)
+            # stop once another full cycle would run past ~5h30m; the queued run takes over
+            if [ $((NOW-START+1500)) -gt 19800 ]; then echo "handing over to the next run"; break; fi
+            WAIT=$((1200-(NOW-T0))); [ $WAIT -gt 0 ] && sleep $WAIT
+          done
